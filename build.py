@@ -20,6 +20,9 @@ build.py - mihomo fnOS 应用统一打包脚本（跨平台，取代了早期的
     - `--version` 显式指定时以它为准。
     - 内核版本取不到（离线）或 tag 不是数字版本（如 `alpha-xxxx`）时，
       回退读 manifest 里手写的 version。见 kernel_version_to_app_version。
+    - 版本探测把 `api.github.com` 当成**一条可回退的链路**而不是硬依赖：
+          环境变量钉版本 → 认证 API → 加速源 API → 网页 302 跳转 → 本地 pin
+      （未认证 API 的 60 次/小时配额按 IP 计，共享 runner 上必然偶发 403）。
 
 下载策略（构建期所有联网下载统一遵守）:
     - 顺序固定为 **先直连、失败再依次走加速源**（https://gh.dpik.top/、
@@ -33,6 +36,12 @@ build.py - mihomo fnOS 应用统一打包脚本（跨平台，取代了早期的
           MIHOMO_DL_TIMEOUT     单源超时秒数（默认 60）
           MIHOMO_FNPACK_TIMEOUT fnpack 下载超时秒数（默认 120）
           MIHOMO_API_TIMEOUT    GitHub API 超时秒数（默认 15）
+          GITHUB_TOKEN / GH_TOKEN
+                                GitHub API 认证（CI 必传：未认证配额 60 次/小时
+                                且按 IP 计，共享 runner 上极易 403 rate limit）
+          MIHOMO_KERNEL_VERSION 钉定内核版本（如 1.19.34），跳过在线版本探测
+          RULES_VERSION / MCX_VERSION / ZASH_VERSION
+                                同上，分别钉定 geo 规则库与两个面板的版本
           MIHOMO_DL_MIRRORS     加速源列表，逗号分隔；留空则只用直连
 
 设计取向（参照 fnos-qbittorrent/build.py）:
@@ -62,6 +71,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -71,6 +82,8 @@ STAGE_DIR = os.path.join(BUILD_DIR, "packroot")   # 交给 fnpack 打的目录
 TMP_DIR = os.path.join(BUILD_DIR, "tmp")          # 构建期临时文件（在 packroot 之外）
 VERSION_FILE = os.path.join(BUILD_DIR, "versions.json")
 MANIFEST_FILE = os.path.join(PROJECT_DIR, "manifest")
+# 上游「上次打包用的版本」记录（由 auto-update 流程维护，纯本地可读）
+PINS_FILE = os.path.join(PROJECT_DIR, "scripts", "pinned-versions.json")
 
 FNPACK_BASE = "https://static2.fnnas.com/fnpack/fnpack-1.2.3"
 FNPACK_VER = "1.2.3"
@@ -97,6 +110,16 @@ DOWNLOAD_TIMEOUT = int(os.environ.get("MIHOMO_DL_TIMEOUT", "60"))
 FNPACK_TIMEOUT = int(os.environ.get("MIHOMO_FNPACK_TIMEOUT", "120"))
 API_TIMEOUT = int(os.environ.get("MIHOMO_API_TIMEOUT", "15"))
 
+# GitHub API 的**未认证**配额是 60 次/小时，且**按 IP 计**。GitHub Actions 的
+# runner 是共享出口 IP，同一时段几十个构建/检查都在消耗同一个 IP 的配额 ——
+# 于是 `GET /repos/.../releases/latest` 会直接 `403 rate limit exceeded`，
+# 而同一个仓库的 Release 资产（github.com，另一套配额）下载却完全正常。
+# 实测事故：x86 任务在 [1/6] 取内核版本号时被 403 打死，同一次运行的 arm
+# 任务因为先抢到配额而通过 —— 表现成「arm 能过、x86 挂」这种诡异现象。
+# 认证后配额按 token 计（5000 次/小时），一次构建只有 3 次 API 调用，绰绰有余。
+# 因此 CI 必须把 GITHUB_TOKEN 传进构建进程（见 build-fpk.yml 的 env）。
+GITHUB_TOKEN = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+
 
 def _parse_mirrors(raw):
     """解析 MIHOMO_DL_MIRRORS（逗号分隔）；空串代表**关闭加速源**。"""
@@ -118,8 +141,9 @@ _DEFAULT_MIRRORS = [
 _mirrors_env = os.environ.get("MIHOMO_DL_MIRRORS")
 MIRRORS = list(_DEFAULT_MIRRORS) if _mirrors_env is None else _parse_mirrors(_mirrors_env)
 
-MIHOMO_API = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
-RULES_API = "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/latest"
+# 上游仓库坐标（latest release 的 tag / 资产 URL 都从这里拼）
+MIHOMO_REPO = "MetaCubeX/mihomo"
+RULES_REPO = "MetaCubeX/meta-rules-dat"
 
 # 目标架构映射。
 # 与 fnos-qbittorrent 不同：mihomo 的 fpk **分架构出包**，因为内核是各架构
@@ -241,11 +265,26 @@ def version_match(component, expected):
 
 # ── 网络 ─────────────────────────────────────────────────────
 
-def http_get(url, timeout=None):
+def http_get(url, timeout=None, headers=None):
+    """发起 GET。**直连** api.github.com 时自动带上认证头（有 token 时）。
+
+    ⚠️ 判断必须用 `startswith` 而不是 `"api.github.com" in url`：
+       `latest_tag` 会构造 `https://gh.dpik.top/https://api.github.com/...`
+       这样的加速源 URL，用 in 判断就会把 GITHUB_TOKEN 发给第三方代理。
+       走加速源的 API 请求一律不带认证（它本来就是给未认证配额打满时兜底的）。
+    同理只对 api.github.com 加认证：github.com 的资产下载不需要 token。
+    """
     if timeout is None:
         timeout = DOWNLOAD_TIMEOUT
-    req = urllib.request.Request(url, headers={"User-Agent": "mihomo-fnos-build/1.0"})
-    return urllib.request.urlopen(req, timeout=timeout)
+    hdrs = {"User-Agent": "mihomo-fnos-build/1.0"}
+    if url.startswith("https://api.github.com"):
+        hdrs["Accept"] = "application/vnd.github+json"
+        if GITHUB_TOKEN:
+            hdrs["Authorization"] = "Bearer " + GITHUB_TOKEN
+    if headers:
+        hdrs.update(headers)
+    return urllib.request.urlopen(urllib.request.Request(url, headers=hdrs),
+                                  timeout=timeout)
 
 
 def read_url(url, timeout=None):
@@ -269,13 +308,110 @@ def ordered_sources(url, mirrors=None):
 
 
 def json_api(url, timeout=None):
-    """取 GitHub API 的 JSON；失败返回 None（不致命，调用方决定回退策略）。"""
+    """取 GitHub API 的 JSON；失败返回 None（不致命，调用方决定回退策略）。
+
+    403/429 单独给提示：那是**配额**而不是网络问题，同一源重试没有意义，
+    上层应当换源 / 换接口（见 latest_tag 的回退链）。
+    """
     try:
         with http_get(url, timeout or API_TIMEOUT) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        hint = ""
+        if e.code in (403, 429):
+            hint = ("（GitHub API 配额受限：未认证按 IP 计 60 次/小时，"
+                    "共享 runner 上极易打满；传入 GITHUB_TOKEN 可走认证配额）")
+        warn("网络获取失败（%s）：HTTP %s %s%s" % (url, e.code, e.reason, hint))
+        return None
     except Exception as e:
         warn("网络获取失败（%s）：%s" % (url, e))
         return None
+
+
+def github_latest_tag_via_redirect(repo, timeout=None):
+    """不走 API 取 latest tag：读 `<repo>/releases/latest` 的 302 跳转目标。
+
+    为什么能绕过 403：api.github.com 与 github.com 是**两套独立的配额**，
+    网页跳转在未认证时也能正常拿到 `/releases/tag/<tag>` 的最终 URL。
+    直连被墙时按「先直连、后加速源」逐级回退 —— 加速源会把整个跳转一起代理，
+    最终 URL 里仍带 `/releases/tag/<tag>`，正则照样抓得到。
+    """
+    url = "https://github.com/%s/releases/latest" % repo
+    for u in ordered_sources(url):
+        try:
+            with http_get(u, timeout or API_TIMEOUT) as resp:
+                final = resp.geturl()
+        except Exception as e:
+            warn("获取 latest 跳转失败（%s）：%s" % (u[:90], e))
+            continue
+        m = re.search(r"/releases/tag/([^/?#]+)", final or "")
+        if m:
+            return urllib.parse.unquote(m.group(1)).strip()
+    return ""
+
+
+def read_pinned(key):
+    """读 scripts/pinned-versions.json 里记录的上游版本（裸版本号，无 v 前缀）。"""
+    try:
+        with open(PINS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        v = (data.get(key) or "").strip()
+    except (OSError, ValueError):
+        return ""
+    return v[1:] if v[:1] in ("v", "V") else v
+
+
+def latest_tag(repo, pin_env=(), pinned_key="", tag_prefix="v"):
+    """尽力拿到 latest release 的**完整 tag**（如 `v1.19.34`）；拿不到返回 ""。
+
+    回退顺序（前一步拿不到才走下一步，全失败才返回 ""）：
+      0. 环境变量钉版本 —— CI 里上游检查已探明版本时直接下发，完全不走网络
+      1. GitHub API 直连 —— 带 GITHUB_TOKEN 时是认证配额，基本不会 403
+      2. GitHub API 走加速源 —— 未认证 + 共享 IP 配额被打满时的旁路
+         （配额按 IP 计，换个出口 IP 就能过）
+      3. 网页跳转（github.com/<repo>/releases/latest 的 302）—— 与 API 不同配额
+      4. scripts/pinned-versions.json 记录的版本 —— 纯本地，无网络
+
+    ⚠️ 全失败时返回 "" 而不抛异常：fetch_kernel 还有「复用缓存内核」兜底，
+       不该因为查不到版本号就把整个构建打死（这正是本次事故的教训）。
+    """
+    def _norm(v):
+        v = (v or "").strip()
+        if not v:
+            return ""
+        return v if v[:1] in ("v", "V") else tag_prefix + v
+
+    for env in pin_env:
+        v = (os.environ.get(env) or "").strip()
+        if v:
+            tag = _norm(v)
+            log("  版本取自环境变量 %s：%s（跳过在线探测）" % (env, tag))
+            return tag
+
+    api = "https://api.github.com/repos/%s/releases/latest" % repo
+    rel = json_api(api)
+    tag = ((rel or {}).get("tag_name") or "").strip()
+    if tag:
+        return tag
+
+    for base in MIRRORS:
+        rel = json_api(base + api)
+        tag = ((rel or {}).get("tag_name") or "").strip()
+        if tag:
+            log("  GitHub API 直连受限，经加速源 %s 取到版本" % base)
+            return tag
+
+    tag = github_latest_tag_via_redirect(repo)
+    if tag:
+        log("  GitHub API 配额受限，改从网页跳转取到版本：%s" % tag)
+        return tag
+
+    v = read_pinned(pinned_key) if pinned_key else ""
+    if v:
+        warn("所有在线接口都拿不到 %s 的版本，回退 scripts/pinned-versions.json：%s"
+             % (repo, v))
+        return _norm(v)
+    return ""
 
 
 def download(url, out_file, description, component=None, version=None, force=False,
@@ -496,12 +632,15 @@ def fetch_kernel(arch_key, force):
     log("[1/6] 下载 mihomo 内核...")
     info = ARCH_MAP[arch_key]
 
-    rel = json_api(MIHOMO_API)
-    tag = (rel or {}).get("tag_name", "").strip()
+    # 版本解析见 latest_tag：环境变量 → 认证 API → 加速源 API → 网页跳转 → 本地 pin。
+    # ⚠️ 这里**不能**只依赖 api.github.com：Actions runner 共享 IP 的未认证配额
+    #    60 次/小时，高峰期直接 403（实测 x86 因它挂掉、arm 侥幸通过）。
+    tag = latest_tag(MIHOMO_REPO, pin_env=("MIHOMO_KERNEL_VERSION",),
+                     pinned_key="kernel")
     if not tag:
         tag = load_versions().get("mihomo", "")
         if tag:
-            warn("网络获取 mihomo 版本失败，回退缓存：%s" % tag)
+            warn("所有在线接口都拿不到 mihomo 版本，回退上次构建缓存：%s" % tag)
     if not tag:
         # 连版本号都拿不到（断网）时，若本地已有校验通过的内核就直接用
         cached = os.path.join(BUILD_DIR, "app", "mihomo")
@@ -510,11 +649,11 @@ def fetch_kernel(arch_key, force):
             os.makedirs(os.path.join(STAGE_DIR, "app"), exist_ok=True)
             shutil.copy2(cached, os.path.join(STAGE_DIR, "app", "mihomo"))
             return ""
-        die("无法获取 mihomo 版本号")
+        die("无法获取 mihomo 版本号（API 配额受限 / 断网，且本地无缓存内核）")
 
     log("  mihomo 版本：%s" % tag)
     asset = "mihomo-linux-%s-%s.gz" % (info["mihomo"], tag)
-    gh = "https://github.com/MetaCubeX/mihomo/releases/download/%s/%s" % (tag, asset)
+    gh = "https://github.com/%s/releases/download/%s/%s" % (MIHOMO_REPO, tag, asset)
 
     dest = os.path.join(STAGE_DIR, "app", "mihomo")
     # ⚠️ 内核缓存放在 .local-build/app/ —— **不在** packroot 里。
@@ -611,8 +750,7 @@ def fetch_kernel(arch_key, force):
 def fetch_geodata(force):
     log("[2/6] 下载 geo 数据...")
 
-    rel = json_api(RULES_API)
-    rules_tag = (rel or {}).get("tag_name", "").strip()
+    rules_tag = latest_tag(RULES_REPO, pin_env=("RULES_VERSION",))
     if rules_tag:
         log("  meta-rules-dat 版本：%s" % rules_tag)
     else:
@@ -621,8 +759,8 @@ def fetch_geodata(force):
     def mirrors_for(name):
         out = []
         if rules_tag:
-            out.append("https://github.com/MetaCubeX/meta-rules-dat/releases/"
-                       "download/%s/%s" % (rules_tag, name))
+            out.append("https://github.com/%s/releases/download/%s/%s"
+                       % (RULES_REPO, rules_tag, name))
         out += [
             "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/" + name,
             "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/" + name,
@@ -787,11 +925,13 @@ def fetch_panels(force):
 
     # 解析两个面板的版本号，用于拼「带版本号的固定 URL」作为回退源。
     # 实测 `releases/latest/download/...` 的 302 跳转在部分网络下容易超时。
+    # 版本号只影响「回退候选 URL」，取不到也不致命（latest 那条仍能下），
+    # 所以这里走同一条 latest_tag 回退链、允许返回空。
     global MCX_TAG, ZASH_TAG
-    MCX_TAG = ((json_api("https://api.github.com/repos/MetaCubeX/metacubexd/"
-                         "releases/latest") or {}).get("tag_name") or "").strip()
-    ZASH_TAG = ((json_api("https://api.github.com/repos/Zephyruso/zashboard/"
-                          "releases/latest") or {}).get("tag_name") or "").strip()
+    MCX_TAG = latest_tag("MetaCubeX/metacubexd", pin_env=("MCX_VERSION",),
+                         pinned_key="metacubexd")
+    ZASH_TAG = latest_tag("Zephyruso/zashboard", pin_env=("ZASH_VERSION",),
+                          pinned_key="zashboard")
     if MCX_TAG:
         log("  MetaCubeXD 版本：%s" % MCX_TAG)
     if ZASH_TAG:

@@ -69,11 +69,22 @@ def http_json(url, timeout=None):
         "User-Agent": "mihomo-fnos-check/1.0",
         "Accept": "application/vnd.github+json",
     })
+    # 未认证时配额 60 次/小时且按 IP 计 —— Actions 共享 IP 上会偶发 403；
+    # CI 里传了 GITHUB_TOKEN，带上它就能走认证配额（5000 次/小时）。
+    # ⚠️ 只认「直连 api.github.com」：latest_tag 会拼出 `加速源/https://api.github.com/...`
+    #    这类 URL，用 in 判断会把 token 泄露给第三方代理。
+    if url.startswith("https://api.github.com"):
+        token = (os.environ.get("GITHUB_TOKEN")
+                 or os.environ.get("GH_TOKEN") or "").strip()
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(req, timeout=timeout or DOWNLOAD_TIMEOUT) as resp:
             return json.loads(resp.read().decode("utf-8", "replace")), None
     except urllib.error.HTTPError as e:
-        return None, "HTTP %s" % e.code
+        return None, "HTTP %s%s" % (e.code,
+                                    "（配额受限，需 GITHUB_TOKEN）"
+                                    if e.code in (403, 429) else "")
     except Exception as e:
         return None, str(e)
 

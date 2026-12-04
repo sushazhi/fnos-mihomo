@@ -29,6 +29,11 @@ on:
         required: false
         type: boolean
         default: true
+      kernel:
+        description: "上游 mihomo 内核版本（调用方已探明时传入，构建不再查 API）"
+        required: false
+        type: string
+        default: ""
 
 # contents: write —— release job 需要建 tag / 发 Release；
 # 被 auto-update.yml 复用时不改仓库内容，只读 + 发 Release。
@@ -100,6 +105,14 @@ jobs:
             runner: ubuntu-24.04-arm
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      # ⚠️ 必须传 token：GitHub API 的**未认证**配额是 60 次/小时、**按 IP** 计，
+      #    Actions runner 是共享出口 IP，高峰期取 /releases/latest 会直接
+      #    403 rate limit exceeded（实测 x86 挂、arm 侥幸过）。认证后按 token
+      #    计配额（5000 次/小时），一次构建只有 3 次 API 调用。
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # 调用方（每周检查）已探明内核版本时直接下发，构建期完全不走版本探测；
+      # 手动 dispatch / tag 推送时为空，由 build.py 自行解析。
+      MIHOMO_KERNEL_VERSION: ${{ inputs.kernel }}
     steps:
       - uses: actions/checkout@v7
 

@@ -57,6 +57,10 @@ jobs:
       #   只有面板变 → <内核版本>.<序号>   （如 1.19.32.1）
       - name: 探测上游版本
         id: probe
+        env:
+          # 未认证的 GitHub API 配额是 60 次/小时、按 IP 计，Actions 共享 IP
+          # 上会偶发 403 rate limit；带 token 走认证配额（5000 次/小时）。
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python scripts/check-updates.py
 
       - name: 判定是否需要构建
@@ -186,6 +190,9 @@ jobs:
     uses: ./.github/workflows/build-fpk.yml
     with:
       version: ${{ needs.check.outputs.version }}
+      # 把刚刚探明的内核版本直接下发给构建，构建期不再打 GitHub API 取版本：
+      # 既省配额，也彻底消除「检查通过、构建却被 403 打死」的不一致。
+      kernel: ${{ needs.check.outputs.kernel }}
       # 显式要求发布：不要依赖被复用 workflow 里的默认值。
       # ⚠️ 被复用的 workflow 里 github.event_name 是本 workflow 的触发事件
       #    （schedule / workflow_dispatch），**不是** 'workflow_call'；
