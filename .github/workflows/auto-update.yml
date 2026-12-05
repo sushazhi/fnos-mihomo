@@ -54,7 +54,7 @@ jobs:
       # 「查不到」绝不能当成「没更新」，否则会出现长期不发版却一直绿灯。
       # 脚本同时读 scripts/pinned-versions.json，算出本次该用哪个包版本：
       #   内核变了 → <内核版本>          （如 1.19.32）
-      #   只有面板变 → <内核版本>.<序号>   （如 1.19.32.1）
+      #   只有面板变 → <内核版本>-<序号>   （如 1.19.32-1；fnpack 原生 x.y.z[-r]）
       - name: 探测上游版本
         id: probe
         env:
@@ -220,5 +220,5 @@ jobs:
             echo "- Zashboard：\`${{ needs.check.outputs.zash }}\`"
             echo "- 构建结果：\`${{ needs.build.result }}\`"
             echo ""
-            echo "> 版本规则：内核更新 → \`<内核版本>\`；仅面板更新 → \`<内核版本>.<序号>\`。"
+            echo "> 版本规则：内核更新 → \`<内核版本>\`；仅面板更新 → \`<内核版本>-<序号>\`（fnpack 原生 \`x.y.z[-r]\`）。"
           } >> "$GITHUB_STEP_SUMMARY"

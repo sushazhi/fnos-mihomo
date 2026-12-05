@@ -58,6 +58,25 @@ build.py - mihomo fnOS 应用统一打包脚本（跨平台，取代了早期的
     而 Windows 文件系统本身也存不住 Unix 执行位，所以在**打包前** chmod 无效，
     唯一可靠的做法是拿到 .fpk 之后重写 tar 内的 mode 字段。
     （在 Linux 上 fnpack 会正确保留 0755，所以这段修复在 Linux 上是幂等的。）
+
+fnpack 1.3.4 带来的两条硬约束（升级时实测，别再踩）:
+    1. `manifest.version` 只接受 `x.y.z[-r]`（x/y/z/r 都是整数）。
+       本项目**主路径就用这个格式**：面板更新发 `1.19.34-1`、`1.19.34-2`…
+       （真机实测 2026-12-04/05：`1.19.34-5 → -6 → -10` 连续覆盖安装都被
+       识别为升级，两位数也成立，与 semver 的 pre-release 规则相反）。
+       所以正常构建不需要改版本号。
+       只有重建**历史四段版本**（`1.19.34.1` ~ `1.19.34.3` 那批）时，fnpack
+       会拒绝四段值，此时才走兼容路径：暂存 manifest 写 3 段，打包后再把
+       四段写回并重算 checksum（见 fnpack_manifest_version / fix_fpk_permissions）。
+    2. `fnpack build` 在**本机导入过开发者证书时默认签名**，包内多出
+       META-INF/{signature.json,checksums.json,developer.crt}。签名覆盖
+       checksums.json 里每个文件的 sha256（含 app.tgz 与 manifest），
+       而我们打包后必须重写 app.tgz（补执行位 + 钉 mtime），manifest 也可能
+       被改写 —— 改了内容签名必然失效，官方手册也写着
+       「修改应用内容后，应重新打包签名」。
+       因此这里**显式 `--nosign`**：与 1.2.3 时代行为一致（那时产物本就没有
+       签名），装机时飞牛只弹「未经验证应用」提示；要出签名包，得先放弃
+       「打包后重写」这条路（Linux 上 fnpack 本就保留 0755，不再需要重写）。
 """
 import argparse
 import gzip
@@ -85,8 +104,8 @@ MANIFEST_FILE = os.path.join(PROJECT_DIR, "manifest")
 # 上游「上次打包用的版本」记录（由 auto-update 流程维护，纯本地可读）
 PINS_FILE = os.path.join(PROJECT_DIR, "scripts", "pinned-versions.json")
 
-FNPACK_BASE = "https://static2.fnnas.com/fnpack/fnpack-1.2.3"
-FNPACK_VER = "1.2.3"
+FNPACK_BASE = "https://static2.fnnas.com/fnpack/fnpack-1.3.4"
+FNPACK_VER = "1.3.4"
 
 # ── 下载策略 ─────────────────────────────────────────────────
 # 顺序固定为「先直连，再加速源」：直连能通时就不必绕道第三方 ——
@@ -151,7 +170,7 @@ RULES_REPO = "MetaCubeX/meta-rules-dat"
 #
 # ⚠️ 这里有**四套命名并存**，分别由不同外部规范决定，**不要试图统一**：
 #   pkg      —— 产物文件名后缀，用 amd64 / arm64（与飞牛官方发布 fnpack 的
-#               命名一致：fnpack-1.2.3-linux-amd64 / -linux-arm64）
+#               命名一致：fnpack-1.3.4-linux-amd64 / -linux-arm64）
 #   mihomo   —— mihomo 上游 release 资产名，Go 惯例 amd64 / arm64
 #   manifest —— 飞牛 platform 字段，官方 Manifest 文档只认 x86 / arm / all
 #               （填 amd64/arm64 是**非法值**，应用中心识别不了架构）
@@ -223,11 +242,13 @@ def get_fnpack_url():
     """按**开发机**平台返回官方 fnpack 下载地址。
 
     ⚠️ 官方文档把 Linux ARM 写成 `-linux-arm64`，但**实测该 URL 404**，
-       真正可用的是 `-linux-arm`（命名在版本间反转过）。已实测验证：
-           fnpack-1.2.3-windows-amd64  200
-           fnpack-1.2.3-linux-amd64    200
-           fnpack-1.2.3-linux-arm      200
-           fnpack-1.2.3-linux-arm64    404
+       真正可用的是 `-linux-arm`（命名在版本间反转过）。1.3.4 实测：
+           fnpack-1.3.4-windows-amd64  200
+           fnpack-1.3.4-linux-amd64    200
+           fnpack-1.3.4-linux-arm      200
+           fnpack-1.3.4-linux-arm64    404
+           fnpack-1.3.4-darwin-amd64   200
+           fnpack-1.3.4-darwin-arm64   200
     """
     plat = get_platform()
     if plat == "windows":
@@ -572,6 +593,39 @@ def kernel_version_to_app_version(tag):
     if not re.match(r"^\d+(\.\d+)*([-+.][0-9A-Za-z.\-]+)?$", v):
         return ""
     return v
+
+
+# fnpack 1.3.4 接受的形式：x.y.z 或 x.y.z-r（x/y/z/r 均为整数）
+FNPACK_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-\d+)?$")
+# 本项目的 4 段版本：<内核版本>.<面板序号>，如 1.19.34.2
+APP_VERSION_4_PART_RE = re.compile(r"^(\d+\.\d+\.\d+)\.(\d+)$")
+# 兜底：任何 x.y.z 起头、后面还带 4 段 / -beta / +meta 之类尾巴的版本
+APP_VERSION_STRIP_RE = re.compile(r"^(\d+\.\d+\.\d+)(?:[.\-+].*)?$")
+
+
+def fnpack_manifest_version(app_version):
+    """把对外的包版本映射成 fnpack 1.3.4 能接受的版本。
+
+    主路径**不需要这个映射**：面板更新就是 `x.y.z-<序号>`（如 `1.19.34-2`），
+    fnpack 原生接受，原样透传。
+
+    只有**历史四段版本**（`1.19.34.1` ~ `1.19.34.3` 那一批，重建旧版本时会
+    用到）会被 fnpack 拒绝：
+        Error: Packing failed. Invalid version "1.19.34.2".
+    此时交给 fnpack 的是 3 段，打包后再由 fix_fpk_permissions 把四段写回包内
+    manifest（checksum 同时重算）。
+
+    返回 (交给 fnpack 的版本, 是否需要打包后写回完整版本)。
+    """
+    v = (app_version or "").strip()
+    if FNPACK_VERSION_RE.match(v):
+        return v, False
+    for pat in (APP_VERSION_4_PART_RE, APP_VERSION_STRIP_RE):
+        m = pat.match(v)
+        if m:
+            return m.group(1), True
+    die("版本号 %r 既不是 fnpack 接受的 x.y.z[-r]，也不是历史的 "
+        "x.y.z.<序号> 形态，无法打包" % v)
 
 
 # ── ELF / geo 校验 ───────────────────────────────────────────
@@ -1451,8 +1505,29 @@ def fix_fpk_permissions(fpk_path):
                     if man_member is not None else None)
     if man_member is not None:
         man_text = man_text or ""
+        new_man = man_text
+        # ── 写回完整版本号（仅历史四段版本需要）────────────────────
+        # 主路径的 `x.y.z-<序号>` 与暂存 manifest 完全一致，这里不会触发；
+        # 只有重建旧的四段版本（1.19.34.2 那种）时，暂存 manifest 里放的是
+        # 3 段版本（见 fnpack_manifest_version），需要把对外值写回包内
+        # manifest —— 设备读的是包里的值，不是暂存目录。
+        cur_ver = ""
+        mv = re.search(r"(?m)^version\s*=\s*(.*)$", new_man)
+        if mv:
+            cur_ver = mv.group(1).strip()
+        if APP_VERSION and cur_ver and cur_ver != APP_VERSION:
+            new_man = re.sub(r"(?m)^version\s*=.*$",
+                             "version                    = " + APP_VERSION,
+                             new_man)
+            log("  已把包内 manifest.version 写回 %s（fnpack 只收 %s）"
+                % (APP_VERSION, cur_ver))
+        # ── 重算 manifest.checksum ────────────────────────────────────
+        # ⚠️ 真实缺陷：fnpack 是在**改写之前**算的 checksum（app.tgz 的 MD5）。
+        # 我们改了 app.tgz（权限位 + 钉时间戳），字节变了，于是 manifest 里的
+        # checksum 与**实际发出去的那个 app.tgz** 对不上。安装器若校验该字段
+        # 就会判定包损坏。这里按最终 app.tgz 重新计算并回写，保证自洽。
         new_man = re.sub(r"(?m)^checksum\s*=.*$",
-                         "checksum                   = " + checksum, man_text)
+                         "checksum                   = " + checksum, new_man)
         if new_man == man_text:
             new_man = man_text.rstrip("\n") + "\nchecksum                   = " + checksum + "\n"
         # 用最终 manifest 重建整包（也顺便钉住时间戳）
@@ -1476,6 +1551,20 @@ def fix_fpk_permissions(fpk_path):
                             else None)
             dst.close()
         fixed = out_buf.getvalue()
+        # 自检：版本与 checksum 必须与最终产物自洽（宁可在本地失败，也别发坏包）
+        with tarfile.open(fileobj=io.BytesIO(fixed), mode="r:") as t:
+            assert_members = {m.name: m for m in t.getmembers()}
+            got_man = t.extractfile(assert_members["manifest"]).read().decode("utf-8")
+            got_md5 = hashlib.md5(
+                t.extractfile(assert_members["app.tgz"]).read()).hexdigest()
+        got_ver = ""
+        gv = re.search(r"(?m)^version\s*=\s*(.*)$", got_man)
+        if gv:
+            got_ver = gv.group(1).strip()
+        if APP_VERSION and got_ver != APP_VERSION:
+            die("包内 manifest.version=%r 与预期 %r 不一致" % (got_ver, APP_VERSION))
+        if got_md5 != checksum:
+            die("包内 manifest.checksum 与 app.tgz 的 MD5 不一致")
         log("  已按最终 app.tgz 重算 manifest.checksum=%s" % checksum[:16])
     else:
         warn("未找到 manifest，跳过 checksum 重算")
@@ -1520,7 +1609,14 @@ def build_fpk(force):
     child_env["TEMP"] = TMP_DIR
     child_env["TMP"] = TMP_DIR
     os.makedirs(TMP_DIR, exist_ok=True)
-    proc = subprocess.run([fnpack, "build", "."], cwd=STAGE_DIR,
+    # ⚠️ 必须显式 `--nosign`：fnpack 1.3.4 起，**本机导入过开发者证书时默认签名**，
+    #    包内会多出 META-INF/{signature.json,checksums.json,developer.crt}。
+    #    签名覆盖每个文件的 sha256（含 app.tgz / manifest），而后面
+    #    fix_fpk_permissions 一定要重写 app.tgz（补执行位、钉 mtime）和 manifest
+    #    （写回 4 段版本、重算 checksum）—— 改了内容签名必然失效，装机校验会报
+    #    「安装文件校验失败」。所以这里保持与 1.2.3 时代一致的无签名产物，
+    #    装机时飞牛只弹「未经验证应用」提示。
+    proc = subprocess.run([fnpack, "build", "--nosign", "."], cwd=STAGE_DIR,
                           capture_output=True, env=child_env)
     stdout = proc.stdout.decode("utf-8", "replace")
     stderr = proc.stderr.decode("utf-8", "replace")
@@ -1532,6 +1628,16 @@ def build_fpk(force):
         if stderr:
             log("  " + stderr[:2000])
         sys.exit(1)
+
+    # 防御：若 fnpack 无视 --nosign 仍写了签名（例如未来版本改了默认值），
+    # 后面重写 tar 必然让签名失效，这里直接拒绝，别发一个校验必失败的包。
+    with gzip.open(out_cache, "rb") as f:
+        _raw = f.read()
+    with tarfile.open(fileobj=io.BytesIO(_raw), mode="r:") as t:
+        signed = [m.name for m in t.getmembers() if m.name.startswith("META-INF/")]
+    if signed:
+        die("fnpack 产物带了签名（%s），而打包后要重写 app.tgz，签名必然失效"
+            % ", ".join(signed[:3]))
 
     # Windows 上 fnpack 把所有文件写成 0666（无执行位），必须修
     fix_fpk_permissions(out_cache)
@@ -1617,8 +1723,14 @@ def main():
                     % kernel_tag)
             warn("内核版本 %r 无法转成包版本，回退 manifest：%s"
                  % (kernel_tag, APP_VERSION))
-    # 把定稿的 version 写回暂存 manifest（platform 已在上一步写对，保持不变）
-    write_manifest(os.path.join(STAGE_DIR, "manifest"), APP_ARCH, APP_VERSION)
+    # 把定稿的 version 写回暂存 manifest（platform 已在上一步写对，保持不变）。
+    # 主路径就是 `x.y.z-<序号>`（fnpack 原生接受，原样写入）；
+    # 只有重建历史四段版本时才会映射成 3 段，并在打包后写回完整值。
+    fnpack_ver, need_rewrite = fnpack_manifest_version(APP_VERSION)
+    if need_rewrite:
+        log("  历史四段版本 %s：fnpack 只收 x.y.z[-r]，打包用 %s，包内写回 %s"
+            % (APP_VERSION, fnpack_ver, APP_VERSION))
+    write_manifest(os.path.join(STAGE_DIR, "manifest"), APP_ARCH, fnpack_ver)
 
     fetch_geodata(force)
     fetch_panels(force)

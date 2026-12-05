@@ -11,15 +11,15 @@ check-updates.py - 探测上游（mihomo 内核 / MetaCubeXD / Zashboard）是�
 
 版本号规则（重要）：
     包版本 = <内核版本>              ← 内核更新时，如 1.19.32
-    包版本 = <内核版本>.<序号>        ← 内核没变、只有面板更新时，如 1.19.32.1
-                                        同一内核基线下逐次递增：.1 → .2 → …
-    为什么用「第四段数字」而不是 `-r2` 这类字母后缀：
-        官方 manifest 文档只说 version 形如 `1.0.0` / `2.1.3-beta`，
-        **没有说明版本如何比较大小**。若飞牛按 semver 规则比较，`-r2` 属于
-        pre-release，会**小于** `1.19.32`，设备会当成降级而不发更新。
-        纯数字点分 `1.19.32.1` 在「字符串比较」和「数字段比较」两种规则下
-        都大于 `1.19.32`，排序无歧义，故采用。
-    内核一变，序号归零（回到 `1.19.32` 本身），因为 `1.20.0 > 1.19.32.5`。
+    包版本 = <内核版本>-<序号>        ← 内核没变、只有面板更新时，如 1.19.32-1
+                                        同一内核基线下逐次递增：-1 → -2 → …
+    为什么是 `x.y.z-<序号>`：这正是 fnpack 1.3.4 **原生接受**的版本格式
+    （`x.y.z[-r]`，r 为整数），所以打包时不必再对 manifest 做任何改写。
+    真机实测（2026-12-04/05，fnOS 设备手动安装，见 README）：
+        1.19.34.2 → 1.19.34-5 → 1.19.34-6 → 1.19.34-10 连续覆盖安装全部
+        被识别为升级。序号单调递增（`-6 → -10` 也成立，说明按数字比较而非
+        字符串比较），所以 `-序号` 可以放心往上加。
+    内核一变，序号归零（回到 `1.19.32` 本身），因为 `1.20.0 > 1.19.32-5`。
 
 状态存放：
     「上次打包用的哪个面板版本」记在 scripts/pinned-versions.json，**不写进
@@ -141,6 +141,14 @@ def main():
     ap = argparse.ArgumentParser(description="探测上游版本更新")
     ap.add_argument("--out", default="", help="把 key=value 结果也写到该文件")
     args = ap.parse_args()
+    # Windows 控制台默认 GBK，直接打印中文/符号会乱码或抛 UnicodeEncodeError；
+    # 与 build.py 同样统一成 UTF-8（失败也不致命）。
+    for stream in ("stdout", "stderr"):
+        s = getattr(sys, stream, None)
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
     results, failures = {}, []
     for key, repo, label in TARGETS:
@@ -186,7 +194,7 @@ def main():
     print("")
 
     # 首次运行（还没有任何记录）时，不把「记录为空」当成「面板有变化」，
-    # 否则第一次跑会凭空多出一个 .1 版本。
+    # 否则第一次跑会凭空多出一个 -1 版本。
     first_run = not st_kernel
     kernel_changed = (not first_run) and (st_kernel != kernel)
     if first_run:
@@ -209,13 +217,13 @@ def main():
 
     # 计算本次包版本
     #   首次运行 / 内核变了 → <内核版本>（序号归零）
-    #   只有面板变        → <内核版本>.<seq+1>
+    #   只有面板变        → <内核版本>-<seq+1>（fnpack 原生接受的 x.y.z-r 格式）
     if first_run or kernel_changed:
         pkg_version = kernel
         next_seq = 0
     elif panels_changed:
         next_seq = st_seq + 1
-        pkg_version = "%s.%d" % (kernel, next_seq)
+        pkg_version = "%s-%d" % (kernel, next_seq)
     else:
         pkg_version = ""
         next_seq = st_seq
