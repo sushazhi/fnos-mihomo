@@ -19,7 +19,7 @@
     "   从而多出一个没必要的 1.19.32-1 发布。"
   ],
   "kernel": "1.19.34",
-  "metacubexd": "1.278.1",
+  "metacubexd": "1.280.1",
   "zashboard": "3.30.0",
-  "panel_seq": 10
+  "panel_seq": 11
 }
