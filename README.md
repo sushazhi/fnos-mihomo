@@ -166,6 +166,9 @@ manifest 做任何改写，版本语义与飞牛打包工具的约束天然一�
 3. 按上表算出本次包版本，再用 **Release tag 是否存在**去重（tag = `v` + 包版本）。
 4. 有更新时把包版本写进 `manifest` 的 `version`，并把本次面板版本写回
    `pinned-versions.json`，一并提交后复用 `build-fpk.yml` 构建发布。
+   `manifest` 的 `changelog` 只写一行：内核更新写
+   `同步上游mihomo <内核版本>`；仅面板更新写
+   `同步上游面板 MetaCubeXD <版本> / Zashboard <版本>`（只列实际变化的面板）。
 
 需要 `contents: write` 权限；若默认分支开了分支保护，自动提交会被拒，
 届时需给 `github-actions[bot]` 放行或改成 PR 流程。

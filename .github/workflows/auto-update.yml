@@ -120,18 +120,49 @@ jobs:
         if: steps.decide.outputs.changed == 'true'
         env:
           VERSION: ${{ steps.decide.outputs.version }}
+          # 更新日志只写一行：内核更新写「同步上游mihomo <内核版本>」，
+          # 仅面板更新写「同步上游面板 <实际变化的面板及版本>」。
+          KC: ${{ steps.probe.outputs.kernel_changed }}
+          KERNEL: ${{ steps.probe.outputs.kernel }}
+          MCX: ${{ steps.probe.outputs.metacubexd }}
+          ZASH: ${{ steps.probe.outputs.zashboard }}
         run: |
           set -euo pipefail
-          # 只改 version 行，保持其余字段（含缩进/注释）原样
+          # 只改 version / changelog 两行，保持其余字段（含缩进/注释）原样
           python - <<'PY'
-          import os, re
+          import json, os, re
           v = os.environ["VERSION"]
+          kernel = os.environ["KERNEL"]
+          mcx = os.environ["MCX"]
+          zash = os.environ["ZASH"]
+          kc = os.environ["KC"] == "true"
+
+          changed = []
+          if not kc:
+              # 此步骤在写状态文件之前执行，pinned-versions.json 仍是上一次打包的版本
+              try:
+                  old = json.load(open("scripts/pinned-versions.json", encoding="utf-8"))
+              except (OSError, ValueError):
+                  old = {}
+              if mcx != (old.get("metacubexd") or ""):
+                  changed.append("MetaCubeXD %s" % mcx)
+              if zash != (old.get("zashboard") or ""):
+                  changed.append("Zashboard %s" % zash)
+
+          if kc or not changed:
+              changelog = "同步上游mihomo %s" % kernel
+          else:
+              changelog = "同步上游面板 " + " / ".join(changed)
+
           p = "manifest"
           s = open(p, encoding="utf-8").read()
           new, n = re.subn(r"(?m)^version\s*=.*$", "version = %s" % v, s, count=1)
           assert n == 1, "manifest 里没找到 version 行"
+          new, n = re.subn(r"(?m)^changelog\s*=.*$", lambda m: "changelog             = %s" % changelog, new, count=1)
+          assert n == 1, "manifest 里没找到 changelog 行"
           open(p, "w", encoding="utf-8", newline="").write(new)
           print("manifest version →", v)
+          print("manifest changelog →", changelog)
           PY
           git --no-pager diff --stat
 
